@@ -11,6 +11,12 @@
           "recordAudioAndroid": false
         }
       ],
+      [
+        "expo-sensors",
+        {
+          "motionPermission": "Permitir que o aplicativo acesse os sensores de movimento para registrar a avaliação postural."
+        }
+      ],
       "expo-asset"
     ],
     "extra": {

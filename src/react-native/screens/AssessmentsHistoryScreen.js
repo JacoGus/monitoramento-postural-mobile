@@ -16,7 +16,7 @@ import AdminPasswordModal from '../components/AdminPasswordModal';
 import {
   clearCollections,
   deleteCollection,
-  getCollections,
+  getCollectionsMetadata,
   updateCollectionParticipant,
 } from '../utils/collectionStorage';
 
@@ -52,7 +52,7 @@ export default function AssessmentsHistoryScreen({
   useEffect(() => {
     let isMounted = true;
 
-    getCollections()
+    getCollectionsMetadata()
       .then((savedCollections) => {
         if (isMounted) {
           setCollections(sortCollections(savedCollections));
@@ -199,16 +199,18 @@ export default function AssessmentsHistoryScreen({
                   {collection.participant?.name || 'Indivíduo sem nome'}
                 </Text>
                 <View style={styles.itemActions}>
-                  <TouchableOpacity
-                    style={styles.iconButton}
-                    onPress={() => beginEditing(collection)}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Editar identificação de ${collection.participant?.name || 'indivíduo'}`}
-                  >
-                    <Text style={styles.editIcon} accessible={false}>
-                      ✎
-                    </Text>
-                  </TouchableOpacity>
+                  {collection.protocol !== 'postural' && (
+                    <TouchableOpacity
+                      style={styles.iconButton}
+                      onPress={() => beginEditing(collection)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Editar identificação de ${collection.participant?.name || 'indivíduo'}`}
+                    >
+                      <Text style={styles.editIcon} accessible={false}>
+                        ✎
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
                     style={styles.iconButton}
                     onPress={() =>
@@ -225,29 +227,48 @@ export default function AssessmentsHistoryScreen({
                 <Text style={styles.collectionDetail}>
                   {getCollectionDate(collection.timestamp)}
                 </Text>
-                <Text style={styles.collectionDetail}>
-                  Teste: {collection.testType || 'Não informado'}
-                </Text>
+                {collection.protocol !== 'postural' && (
+                  <Text style={styles.collectionDetail}>
+                    Teste: {collection.testType || 'Não informado'}
+                  </Text>
+                )}
                 <Text style={styles.collectionDetail}>
                   Duração: {Number(collection.metrics?.durationSeconds ?? 0).toFixed(1)} s
                   {' · '}
-                  {collection.metrics?.readingCount ?? readings.length} leituras
+                  {collection.metrics?.readingCount ??
+                    collection.metrics?.fullSampleCount ??
+                    collection.readingCount ??
+                    readings.length} leituras
                 </Text>
-                <Text style={styles.collectionDetail}>
-                  Estático / Dinâmico: {staticCount} / {dynamicCount}
-                </Text>
+                {collection.protocol === 'postural' ? (
+                  <>
+                    <Text style={styles.collectionDetail}>
+                      Condição: {collection.testType || 'Não informada'}
+                    </Text>
+                    <Text style={styles.collectionDetail}>
+                      Frequência efetiva: {collection.effectiveSamplingHz?.toFixed(1) ?? '—'} Hz
+                      {' · '}amostras nativas: {collection.sensorReadingsCount ?? '—'}
+                    </Text>
+                  </>
+                ) : (
+                  <Text style={styles.collectionDetail}>
+                    Estático / Dinâmico: {staticCount} / {dynamicCount}
+                  </Text>
+                )}
                 <Text style={styles.collectionType}>
                   {collection.collectionType === 'padrao' ? 'Padrão' : 'Avaliação'}
                 </Text>
 
-                <TouchableOpacity
-                  style={styles.detailsButton}
-                  onPress={() => onViewDetails(collection)}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Ver detalhes da avaliação de ${collection.participant?.name || 'indivíduo'}`}
-                >
-                  <Text style={styles.detailsButtonText}>Visualizar Detalhes</Text>
-                </TouchableOpacity>
+                {collection.protocol !== 'postural' && (
+                  <TouchableOpacity
+                    style={styles.detailsButton}
+                    onPress={() => onViewDetails(collection)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Ver detalhes da avaliação de ${collection.participant?.name || 'indivíduo'}`}
+                  >
+                    <Text style={styles.detailsButtonText}>Visualizar Detalhes</Text>
+                  </TouchableOpacity>
+                )}
 
                 <View style={styles.exportRow}>
                   <TouchableOpacity

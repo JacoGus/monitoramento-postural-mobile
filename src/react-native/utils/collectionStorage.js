@@ -1,8 +1,55 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system/legacy';
 
 export const COLLECTIONS_STORAGE_KEY = '@monitoramento-postural/coletas';
 
-export async function getCollections() {
+const getCollectionDataFileUri = (collectionId) => {
+  if (typeof collectionId !== 'string' || collectionId.length === 0) {
+    throw new Error('A avaliação postural não possui um identificador válido.');
+  }
+  if (!FileSystem.documentDirectory) {
+    throw new Error('Não foi possível acessar o armazenamento do aplicativo.');
+  }
+  const safeId = collectionId.replace(/[^a-zA-Z0-9_-]/g, '-');
+  return `${FileSystem.documentDirectory}postural-${safeId}.json`;
+};
+
+const writePosturalCollectionData = async (collection) => {
+  if (
+    !Array.isArray(collection.readings) ||
+    !Array.isArray(collection.sensorReadings)
+  ) {
+    throw new Error('A coleta postural não contém as séries IMU completas.');
+  }
+
+  const dataFileUri = getCollectionDataFileUri(collection.id);
+  const data = JSON.stringify({
+    readings: collection.readings,
+    sensorReadings: collection.sensorReadings,
+  });
+  try {
+    await FileSystem.writeAsStringAsync(dataFileUri, data, {
+      encoding: FileSystem.EncodingType.UTF8,
+    });
+  } catch (error) {
+    try {
+      await FileSystem.deleteAsync(dataFileUri, { idempotent: true });
+    } catch (cleanupError) {
+      console.error('Falha ao remover arquivo IMU incompleto:', cleanupError);
+    }
+    throw error;
+  }
+
+  const { readings, sensorReadings, ...metadata } = collection;
+  return {
+    ...metadata,
+    dataFileUri,
+    readingCount: readings.length,
+    sensorReadingsCount: sensorReadings.length,
+  };
+};
+
+export async function getCollectionsMetadata() {
   const storedCollections = await AsyncStorage.getItem(COLLECTIONS_STORAGE_KEY);
   if (storedCollections === null) {
     return [];
@@ -13,26 +60,123 @@ export async function getCollections() {
     throw new Error('O histórico armazenado não está em um formato válido.');
   }
 
-  return collections;
+  const hasLegacyPosturalData = collections.some(
+    (collection) =>
+      collection?.protocol === 'postural' &&
+      !collection.dataFileUri &&
+      Array.isArray(collection.readings) &&
+      Array.isArray(collection.sensorReadings)
+  );
+  if (!hasLegacyPosturalData) return collections;
+
+  const migratedCollections = await Promise.all(
+    collections.map((collection) =>
+      collection?.protocol === 'postural' &&
+      !collection.dataFileUri &&
+      Array.isArray(collection.readings) &&
+      Array.isArray(collection.sensorReadings)
+        ? writePosturalCollectionData(collection)
+        : collection
+    )
+  );
+  await AsyncStorage.setItem(
+    COLLECTIONS_STORAGE_KEY,
+    JSON.stringify(migratedCollections)
+  );
+  return migratedCollections;
+}
+
+const deleteCollectionDataFile = async (collection) => {
+  if (!collection.dataFileUri) return;
+  if (collection.dataFileUri !== getCollectionDataFileUri(collection.id)) {
+    throw new Error('O caminho do arquivo de dados da avaliação é inválido.');
+  }
+  await FileSystem.deleteAsync(collection.dataFileUri, { idempotent: true });
+};
+
+const hydrateCollection = async (collection) => {
+  if (!collection.dataFileUri) return collection;
+
+  if (collection.dataFileUri !== getCollectionDataFileUri(collection.id)) {
+    throw new Error('O caminho do arquivo de dados da avaliação é inválido.');
+  }
+  const serializedData = await FileSystem.readAsStringAsync(
+    collection.dataFileUri,
+    { encoding: FileSystem.EncodingType.UTF8 }
+  );
+  const data = JSON.parse(serializedData);
+  if (
+    !data ||
+    !Array.isArray(data.readings) ||
+    !Array.isArray(data.sensorReadings)
+  ) {
+    throw new Error('Os dados IMU armazenados não estão em um formato válido.');
+  }
+  return {
+    ...collection,
+    readings: data.readings,
+    sensorReadings: data.sensorReadings,
+  };
+};
+
+export async function getCollection(collectionId) {
+  if (typeof collectionId !== 'string' || collectionId.length === 0) {
+    throw new Error('A avaliação selecionada não possui um identificador válido.');
+  }
+  const collections = await getCollectionsMetadata();
+  const collection = collections.find((item) => item.id === collectionId);
+  if (!collection) {
+    throw new Error('A avaliação selecionada não foi encontrada no histórico.');
+  }
+  return hydrateCollection(collection);
+}
+
+export async function getCollections() {
+  const collections = await getCollectionsMetadata();
+  return Promise.all(collections.map(hydrateCollection));
 }
 
 export async function saveCollection(collection) {
-  const collections = await getCollections();
-  const updatedCollections = [...collections, collection];
-  await AsyncStorage.setItem(
-    COLLECTIONS_STORAGE_KEY,
-    JSON.stringify(updatedCollections)
-  );
+  const collections = await getCollectionsMetadata();
+  let storedCollection = collection;
+
+  if (collection.protocol === 'postural') {
+    storedCollection = await writePosturalCollectionData(collection);
+  }
+
+  const updatedCollections = [...collections, storedCollection];
+  try {
+    await AsyncStorage.setItem(
+      COLLECTIONS_STORAGE_KEY,
+      JSON.stringify(updatedCollections)
+    );
+  } catch (error) {
+    if (storedCollection.dataFileUri) {
+      try {
+        await FileSystem.deleteAsync(storedCollection.dataFileUri, {
+          idempotent: true,
+        });
+      } catch (cleanupError) {
+        console.error(
+          'Falha ao remover arquivo após falha do histórico:',
+          cleanupError
+        );
+      }
+    }
+    throw error;
+  }
   return updatedCollections;
 }
 
 export async function getCollectionsCount() {
-  const collections = await getCollections();
+  const collections = await getCollectionsMetadata();
   return collections.length;
 }
 
 export async function clearCollections() {
+  const collections = await getCollectionsMetadata();
   await AsyncStorage.removeItem(COLLECTIONS_STORAGE_KEY);
+  await Promise.all(collections.map(deleteCollectionDataFile));
 }
 
 export async function deleteCollection(collectionId) {
@@ -40,7 +184,7 @@ export async function deleteCollection(collectionId) {
     throw new Error('A avaliação selecionada não possui um identificador válido.');
   }
 
-  const collections = await getCollections();
+  const collections = await getCollectionsMetadata();
   if (!collections.some((collection) => collection.id === collectionId)) {
     throw new Error('A avaliação selecionada não foi encontrada no histórico.');
   }
@@ -52,6 +196,10 @@ export async function deleteCollection(collectionId) {
     COLLECTIONS_STORAGE_KEY,
     JSON.stringify(updatedCollections)
   );
+  const deletedCollection = collections.find(
+    (collection) => collection.id === collectionId
+  );
+  await deleteCollectionDataFile(deletedCollection);
   return updatedCollections;
 }
 
@@ -60,7 +208,7 @@ export async function updateCollectionParticipant(collectionId, participant) {
     throw new Error('A avaliação selecionada não possui um identificador válido.');
   }
 
-  const collections = await getCollections();
+  const collections = await getCollectionsMetadata();
   const collectionIndex = collections.findIndex(
     (collection) => collection.id === collectionId
   );

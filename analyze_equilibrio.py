@@ -23,6 +23,12 @@ STATIC_PHASE = "Estatico"
 DYNAMIC_PHASE = "Dinamico"
 CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
+POSTURAL_TIME_COLUMN = "Tempo ativo (ms)"
+POSTURAL_SIGNAL_COLUMNS = (
+    "Aceleração linear ML (m/s²)",
+    "Aceleração linear AP (m/s²)",
+    "Aceleração linear vertical (m/s²)",
+)
 
 COLUMN_ALIASES = {
     TIME_COLUMN: {"tempo ms", "tempo 50ms"},
@@ -239,7 +245,10 @@ def save_plots(data: pd.DataFrame, output_dir: Path) -> tuple[Path, Path]:
 
 
 def analyze(excel_path: Path, output_dir: Path | None = None) -> tuple[Path, Path]:
-    """Executa a análise completa e retorna os caminhos das figuras."""
+    """Analisa exportações cervical ou postural e retorna os caminhos das figuras."""
+    if "Série temporal" in pd.ExcelFile(excel_path).sheet_names:
+        return analyze_postural(excel_path, output_dir)
+
     data = load_measurements(excel_path)
     static_data = data.loc[data[PHASE_COLUMN].eq(STATIC_PHASE)].copy()
     dynamic_data = data.loc[data[PHASE_COLUMN].eq(DYNAMIC_PHASE)].copy()
@@ -263,6 +272,151 @@ def analyze(excel_path: Path, output_dir: Path | None = None) -> tuple[Path, Pat
           f"{len(filtered_dynamic)} dinâmicas")
     print(f"Gráficos salvos em: {paths[0]} e {paths[1]}")
 
+    return paths
+
+
+def load_postural_measurements(excel_path: Path) -> pd.DataFrame:
+    """Carrega a série sincronizada exportada pelo protocolo postural."""
+    if not excel_path.is_file():
+        raise FileNotFoundError(f"Arquivo não encontrado: {excel_path}")
+
+    source = pd.read_excel(excel_path, sheet_name="Série temporal", engine="openpyxl")
+    required_columns = [POSTURAL_TIME_COLUMN, *POSTURAL_SIGNAL_COLUMNS]
+    missing = [column for column in required_columns if column not in source.columns]
+    if missing:
+        raise ValueError(
+            "A aba 'Série temporal' não contém as colunas obrigatórias: "
+            + ", ".join(missing)
+        )
+
+    data = source[required_columns].copy()
+    for column in required_columns:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+
+    values = data[required_columns].to_numpy(dtype=float)
+    invalid_rows = ~np.isfinite(values).all(axis=1)
+    if invalid_rows.any():
+        excel_rows = (data.index[invalid_rows] + 2).tolist()
+        raise ValueError(
+            "Há timestamps ou acelerações inválidas na aba 'Série temporal', "
+            f"linhas: {excel_rows[:10]}"
+        )
+
+    elapsed_ms = data[POSTURAL_TIME_COLUMN].to_numpy(dtype=float)
+    if len(data) < 2 or np.any(np.diff(elapsed_ms) <= 0):
+        raise ValueError(
+            "A coluna 'Tempo ativo (ms)' precisa ter ao menos duas leituras "
+            "em ordem estritamente crescente."
+        )
+
+    return data
+
+
+def filter_postural_measurements(
+    data: pd.DataFrame,
+) -> tuple[pd.DataFrame, float]:
+    """Filtra a aceleração linear sincronizada sem recalibrar a gravidade."""
+    elapsed_ms = data[POSTURAL_TIME_COLUMN].to_numpy(dtype=float)
+    sample_rate_hz = 1000.0 / float(np.median(np.diff(elapsed_ms)))
+    if sample_rate_hz <= 2 * CUTOFF_HZ:
+        raise ValueError(
+            f"A frequência estimada ({sample_rate_hz:.2f} Hz) precisa ser "
+            f"maior que {2 * CUTOFF_HZ:.1f} Hz para um corte de {CUTOFF_HZ:g} Hz."
+        )
+
+    sos = butter(
+        FILTER_ORDER,
+        CUTOFF_HZ,
+        btype="lowpass",
+        fs=sample_rate_hz,
+        output="sos",
+    )
+    pad_length = 3 * (
+        2 * len(sos)
+        + 1
+        - min(int((sos[:, 2] == 0).sum()), int((sos[:, 5] == 0).sum()))
+    )
+    if len(data) <= pad_length:
+        raise ValueError(
+            f"A filtragem requer mais de {pad_length} leituras; "
+            f"a planilha contém {len(data)}."
+        )
+
+    filtered = data.copy()
+    for column in POSTURAL_SIGNAL_COLUMNS:
+        filtered[column] = sosfiltfilt(
+            sos, data[column].to_numpy(dtype=float)
+        )
+    return filtered, sample_rate_hz
+
+
+def save_postural_plots(
+    data: pd.DataFrame, output_dir: Path
+) -> tuple[Path, Path]:
+    """Salva a série temporal e o estabilograma do protocolo postural."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    time_seconds = data[POSTURAL_TIME_COLUMN].to_numpy(dtype=float) / 1000.0
+    labels = ("ML", "AP", "Vertical")
+    colors = ("#1565C0", "#2E7D32", "#EF6C00")
+
+    time_plot_path = output_dir / "series_temporais_postural.png"
+    figure, axis = plt.subplots(figsize=(12, 6))
+    for column, label, color in zip(
+        POSTURAL_SIGNAL_COLUMNS, labels, colors
+    ):
+        axis.plot(time_seconds, data[column], color=color, label=label)
+    axis.axvline(2, color="#424242", linestyle="--", linewidth=1.2,
+                 label="Início da janela analisada")
+    analysis_end = max(0, time_seconds[-1] - 2)
+    axis.axvline(analysis_end, color="#616161", linestyle="--", linewidth=1.2,
+                 label="Fim da janela analisada")
+    axis.set(
+        title="Aceleração linear estimada — protocolo postural",
+        xlabel="Tempo ativo (s)",
+        ylabel="Aceleração (m/s²)",
+    )
+    axis.grid(True, alpha=0.25)
+    axis.legend()
+    figure.tight_layout()
+    figure.savefig(time_plot_path, dpi=200)
+    plt.close(figure)
+
+    stabilogram_path = output_dir / "estabilograma_postural.png"
+    figure, axis = plt.subplots(figsize=(8, 8))
+    axis.plot(
+        data[POSTURAL_SIGNAL_COLUMNS[0]],
+        data[POSTURAL_SIGNAL_COLUMNS[1]],
+        color="#1565C0",
+        alpha=0.7,
+        linewidth=0.8,
+    )
+    axis.set(
+        title="Trajetória de aceleração ML × AP",
+        xlabel="Aceleração ML (m/s²)",
+        ylabel="Aceleração AP (m/s²)",
+    )
+    axis.set_aspect("equal", adjustable="datalim")
+    axis.grid(True, alpha=0.25)
+    figure.tight_layout()
+    figure.savefig(stabilogram_path, dpi=200)
+    plt.close(figure)
+
+    return time_plot_path, stabilogram_path
+
+
+def analyze_postural(
+    excel_path: Path, output_dir: Path | None = None
+) -> tuple[Path, Path]:
+    """Executa a análise do XLSX postural sem alterar as leituras exportadas."""
+    data = load_postural_measurements(excel_path)
+    filtered, sample_rate_hz = filter_postural_measurements(data)
+    destination = output_dir or excel_path.parent / "analise_equilibrio"
+    paths = save_postural_plots(filtered, destination)
+
+    print(f"Leituras sincronizadas: {len(data)}")
+    print(f"Frequência estimada: {sample_rate_hz:.2f} Hz")
+    print("Sinais: aceleração linear estimada ML/AP/vertical, filtrados a 5 Hz")
+    print(f"Gráficos salvos em: {paths[0]} e {paths[1]}")
     return paths
 
 

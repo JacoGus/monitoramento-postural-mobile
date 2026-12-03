@@ -1,7 +1,7 @@
 # Monitoramento Postural Mobile
 
-[![React Native](https://img.shields.io/badge/React_Native-0.86.3-61DAFB?logo=react&logoColor=white)](https://reactnative.dev/)
-[![Expo SDK](https://img.shields.io/badge/Expo_SDK-57-000020?logo=expo&logoColor=white)](https://expo.dev/)
+[![React Native](https://img.shields.io/badge/React_Native-0.88.1-61DAFB?logo=react&logoColor=white)](https://reactnative.dev/)
+[![Expo SDK](https://img.shields.io/badge/Expo_SDK-58-000020?logo=expo&logoColor=white)](https://expo.dev/)
 [![JavaScript](https://img.shields.io/badge/JavaScript-ES6%2B-F7DF1E?logo=javascript&logoColor=222222)](https://developer.mozilla.org/docs/Web/JavaScript)
 [![Plataformas](https://img.shields.io/badge/Plataformas-Android%20%7C%20iOS-3DDC84)](https://expo.dev/)
 
@@ -41,25 +41,36 @@ O aplicativo oferece um fluxo para identificar cada coleta, iniciar e encerrar a
 - Suavização EMA dos dados exibidos e métricas RMS dos eixos configurados, calculadas somente na fase dinâmica.
 - Verificação da disponibilidade do giroscópio antes de iniciar a avaliação.
 - Script Python para calibrar os eixos pela fase estática, aplicar filtro Butterworth e gerar gráficos.
+- Protocolo adicional de equilíbrio estático com acelerômetro e giroscópio sincronizados, condições configuráveis e métricas de aceleração por eixo anatômico.
 
 ## Tecnologias utilizadas
 
 - [React Native](https://reactnative.dev/) — interface móvel.
-- [Expo SDK 57](https://expo.dev/) — ferramentas e módulos nativos.
-- [Expo Sensors](https://docs.expo.dev/versions/v57.0.0/sdk/sensors/) — leitura do giroscópio.
-- [AsyncStorage](https://react-native-async-storage.github.io/async-storage/) — armazenamento local persistente das coletas.
-- [Expo Audio](https://docs.expo.dev/versions/v57.0.0/sdk/audio/) — reprodução dos sinais sonoros.
-- [Expo FileSystem](https://docs.expo.dev/versions/v57.0.0/sdk/filesystem/) — gravação temporária da planilha.
-- [Expo Sharing](https://docs.expo.dev/versions/v57.0.0/sdk/sharing/) — compartilhamento nativo do arquivo.
+- [Expo SDK 58](https://expo.dev/) — ferramentas e módulos nativos.
+- [Expo Sensors](https://docs.expo.dev/versions/v58.0.0/sdk/sensors/) — leitura do acelerômetro e giroscópio.
+- [AsyncStorage](https://react-native-async-storage.github.io/async-storage/) — armazenamento local do histórico e dos metadados.
+- [Expo Audio](https://docs.expo.dev/versions/v58.0.0/sdk/audio/) — reprodução dos sinais sonoros.
+- [Expo FileSystem](https://docs.expo.dev/versions/v58.0.0/sdk/filesystem/) — armazenamento das séries IMU posturais e gravação temporária da planilha.
+- [Expo Sharing](https://docs.expo.dev/versions/v58.0.0/sdk/sharing/) — compartilhamento nativo do arquivo.
 - [SheetJS (`xlsx`)](https://www.npmjs.com/package/xlsx) — criação da planilha Excel.
 - [React Native Safe Area Context](https://github.com/AppAndFlow/react-native-safe-area-context) — adaptação às áreas seguras da tela.
 - Python, [pandas](https://pandas.pydata.org/), [SciPy](https://scipy.org/) e [Matplotlib](https://matplotlib.org/) — processamento e visualização dos dados exportados.
 
 ## Estrutura do app e Expo Go
 
-O ponto de entrada `App.js` na raiz reexporta a tela principal de `src/react-native/screens/HomeScreen.js`. Componentes reutilizáveis ficam em `src/react-native/components/`, e o acesso ao AsyncStorage fica em `src/react-native/utils/collectionStorage.js`. A tela importa esses módulos com caminhos relativos, por exemplo `../components/AdminPasswordModal` e `../utils/collectionStorage`.
+O ponto de entrada `App.js` na raiz reexporta `src/react-native/screens/HomeScreen.js`, que permite escolher entre o fluxo cervical existente e o novo protocolo postural. O fluxo cervical está em `LegacyAssessmentScreen.js`; a configuração e execução postural ficam em `PosturalAssessmentScreen.js`. A integração dos sensores fica em `sensors/posturalSensor.js`, as métricas em `biomechanics/posturalMetrics.js`, a exportação em `export/posturalExport.js`, os tipos em `types/assessment.d.ts` e o histórico local em `utils/collectionStorage.js`.
 
-O app usa módulos Expo e React Native compatíveis com Expo Go, incluindo AsyncStorage, sensores, áudio, compartilhamento, SVG e armazenamento de arquivos; não foi adicionado código nativo personalizado. A disponibilidade do giroscópio depende do dispositivo iOS.
+O app usa módulos Expo e React Native compatíveis com Expo Go; não foi adicionado código nativo personalizado. Para iOS, a configuração Expo inclui a mensagem de permissão de movimento. A disponibilidade e a frequência real dos sensores dependem do dispositivo.
+
+## Protocolo de equilíbrio estático
+
+Na tela inicial, selecione **Equilíbrio estático** para cadastrar um código anônimo e configurar idade, gênero, histórico de quedas, escore PPA (opcionais), condição, duração (20–30 s), frequência alvo (50, 100 ou 200 Hz), posicionamento e mapeamento dos eixos ML/AP/vertical. Antes da coleta, use **Verificar sensores e gravidade em repouso** e confira manualmente o mapeamento com movimentos pequenos direita–esquerda e frente–trás, mantendo o aparelho fixo ao corpo. O histórico mantém metadados no AsyncStorage e grava as séries IMU em arquivos privados do armazenamento do app; os dados legados em linha são migrados ao abrir o histórico.
+
+A coleta usa assinaturas simultâneas de acelerômetro e giroscópio. Os timestamps nativos (emitidos pela API em segundos) são convertidos para milissegundos e alinhados por interpolação linear em uma grade temporal comum. O XLSX/CSV mantém tanto as amostras nativas sem interpolação quanto a série sincronizada, identificando os timestamps de origem e as amostras interpoladas. Acelerômetro é convertido de g para m/s², e giroscópio permanece em rad/s. A orientação relativa é estimada por integração do giroscópio corrigida pela direção da gravidade (filtro complementar); sem magnetômetro, o rumo/yaw não é observado e pode derivar. A aceleração linear resulta da remoção da gravidade estimada. A taxa efetiva é calculada a partir dos timestamps recebidos, não presumida a partir da frequência solicitada.
+
+Os primeiros e últimos dois segundos são excluídos dos cálculos, mas a série completa permanece nos gráficos e na exportação. São calculados média, média absoluta, desvio-padrão, RMS, pico a pico, pico absoluto e assinado, instante do pico, conversão para g e jerk médio da magnitude em ML, AP e vertical. XLSX e CSV incluem metadados, métricas e amostras brutas, lineares, angulares, timestamps e quaternion.
+
+O filtro complementar e a estimativa de aceleração linear são aproximações para coleta exploratória; não substituem validação instrumental/metodológica. A exportação inclui os dados completos para reprocessamento. O armazenamento local não é criptografado: prefira códigos anônimos e siga consentimento, protocolo e aprovações éticas aplicáveis. Alertas de movimento brusco são indicadores de qualidade, não detectores clínicos de queda.
 
 ## Limpeza do histórico
 
@@ -106,7 +117,7 @@ Com o servidor iniciado, abra o projeto no Expo Go ou use o QR code exibido no t
 6. Toque em **Parar Avaliação** quando a coleta dinâmica terminar; se informou um tempo, a captura encerra automaticamente após esse período de gravação. Os gráficos e o resumo ficam disponíveis no aplicativo, e a coleta concluída é salva no histórico local.
 7. O menu nativo de compartilhamento da planilha `.xlsx` é aberto ao encerrar a coleta. Na tela de resultados, use **Exportar XLSX** ou **Exportar CSV** para compartilhar qualquer formato novamente, ou inicie uma nova avaliação. O CSV inclui a identificação do indivíduo e cada leitura do giroscópio. Na tela inicial, **Histórico de Avaliações** abre as coletas salvas, com opção de rever os gráficos e métricas, editar o nome e o CPF/RG, ou exportar cada coleta em XLSX/CSV. A exclusão individual e **Limpar todo o histórico** solicitam a senha administrativa `123456`. A tela inicial também mostra a quantidade de coletas armazenadas no dispositivo.
 
-O histórico é mantido localmente pelo AsyncStorage e não é sincronizado com um servidor. O AsyncStorage não criptografa os dados; considere essa característica ao registrar informações pessoais identificáveis.
+O histórico é mantido localmente e não é sincronizado com um servidor. Nem o AsyncStorage nem os arquivos locais são criptografados pelo app; considere essa característica ao registrar informações pessoais identificáveis.
 
 Os gráficos do app mostram os eixos do giroscópio ao longo do tempo e a dispersão dos eixos laterais e anteroposteriores, com a média da fase estática removida e uma suavização EMA de 3 Hz aplicada para visualização e cálculo das métricas. Os eixos do estabilograma podem ser alterados pelas constantes `EIXO_LATERAL` e `EIXO_ANTERO_POSTERIOR` no início de `App.js`. A tela informa duração, leituras por fase e RMS dinâmico dos eixos X/Y. Os resultados também incluem a área da elipse de confiança de 95% X/Y, o jerk médio absoluto tridimensional e a velocidade média da trajetória angular X/Y. A área da elipse usa a aproximação qui-quadrado de 5,991 para uma distribuição bivariada aproximadamente normal; o jerk deriva a velocidade angular duas vezes usando os timestamps; e a velocidade é o comprimento da trajetória X/Y do giroscópio dividido pelo tempo da fase dinâmica. As unidades são, respectivamente, (rad/s)², rad/s³ e rad/s².
 
@@ -116,7 +127,7 @@ Essas métricas descrevem o movimento angular registrado pelo celular e não rep
 
 ## Análise dos dados com Python
 
-O script `analyze_equilibrio.py` lê a planilha exportada, separa as fases estática e dinâmica, calcula o offset de cada eixo usando a média da fase estática e aplica um filtro passa-baixa Butterworth de quarta ordem com corte em 5 Hz. Em seguida, salva `series_temporais.png` (com a transição de fase marcada) e `estabilograma.png` na pasta `analise_equilibrio`, ao lado da planilha.
+O script `analyze_equilibrio.py` mantém a análise das planilhas cervicais (fases estática/dinâmica, remoção do offset estático e Butterworth de quarta ordem a 5 Hz). Também reconhece a aba `Série temporal` do XLSX postural, filtra as acelerações lineares ML/AP/vertical já estimadas no app e salva `series_temporais_postural.png` e `estabilograma_postural.png` na pasta de saída.
 
 Instale Python 3.10 ou superior e as dependências:
 
@@ -149,7 +160,7 @@ Para escolher outro diretório para as imagens:
 python analyze_equilibrio.py caminho/para/avaliacao.xlsx --saida caminho/para/graficos
 ```
 
-O filtro requer que a frequência de amostragem estimada a partir da coluna de tempo seja superior a 10 Hz. A taxa é estimada pela mediana dos intervalos entre amostras. Os gráficos representam a velocidade angular do giroscópio e servem como visualização da telemetria; não são uma medida clínica de centro de pressão nem fornecem diagnóstico.
+O filtro requer que a frequência de amostragem estimada a partir da coluna de tempo seja superior a 10 Hz. A taxa é estimada pela mediana dos intervalos entre amostras. Na análise cervical, os gráficos representam velocidade angular; na postural, aceleração linear estimada. Ambos são visualizações da telemetria, não medidas clínicas diretas do centro de pressão nem diagnósticos.
 
 ## Equipe e créditos
 
