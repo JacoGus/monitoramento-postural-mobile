@@ -23,6 +23,49 @@ export interface ParticipantMetadata {
   observations: string;
 }
 
+export interface CollectionParticipant {
+  id?: string;
+  name: string;
+  documentId?: string;
+  posturalId?: string;
+}
+
+export interface GyroscopeReading {
+  elapsedMs: number;
+  x: number;
+  y: number;
+  z: number;
+  phase?: 'Estatico' | 'Dinamico' | 'Estático' | 'Dinâmico';
+}
+
+export interface LegacyAssessmentMetrics {
+  durationSeconds: number;
+  readingCount: number;
+  rmsX: number | null;
+  rmsY: number | null;
+  confidenceEllipseArea95: number | null;
+  meanAbsoluteJerk: number | null;
+  meanSwayVelocity: number | null;
+}
+
+export interface LegacyCollection {
+  id: string;
+  orderNumber?: number;
+  protocol?: 'cervical';
+  timestamp: string;
+  participant: CollectionParticipant;
+  testType: string;
+  collectionType: 'padrao' | 'avaliacao';
+  durationSeconds: number | null;
+  readings: GyroscopeReading[];
+  metrics?: LegacyAssessmentMetrics;
+}
+
+export interface GyroscopeSamplingConfiguration {
+  intervalMs: number;
+  requestedFrequencyHz: number;
+}
+
 export interface PosturalSample {
   timestampMs: number;
   elapsedMs: number;
@@ -92,6 +135,7 @@ export interface PosturalMetrics {
 
 export interface PosturalCollection {
   id: string;
+  orderNumber?: number;
   protocol: 'postural';
   timestamp: string;
   participant: ParticipantMetadata & { name: string; documentId: string };

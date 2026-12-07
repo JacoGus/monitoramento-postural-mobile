@@ -21,9 +21,14 @@ import * as XLSX from 'xlsx';
 import {
   getCollectionsCount,
   getCollection,
+  getCollections,
+  deleteParticipantCollections,
+  getNextCollectionOrder,
   saveCollection,
 } from '../utils/collectionStorage';
+import { getParticipantOrderKey } from '../utils/collectionOrder';
 import { exportPosturalCollection } from '../export/posturalExport';
+import { exportGlobalCollections } from '../export/globalCollectionExport';
 import AssessmentsHistoryScreen from './AssessmentsHistoryScreen';
 
 const UPDATE_INTERVAL_MS = 50;
@@ -469,21 +474,38 @@ function MovementScatterChart({ readings }) {
   );
 }
 
-export default function LegacyAssessmentScreen({ onExit }) {
+const monotonicNow = () =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+
+export default function LegacyAssessmentScreen({
+  onExit,
+  onOpenPostural,
+  participant,
+  samplingIntervalMs = UPDATE_INTERVAL_MS,
+  initialSection = 'home',
+  historyOrigin = 'execution',
+  onCollectionsChanged,
+  onParticipantUpdated,
+  onViewPosturalDetails,
+}) {
   const [status, setStatus] = useState('idle');
   const [countdown, setCountdown] = useState(null);
   const [assessmentResults, setAssessmentResults] = useState(null);
   const [exportStatus, setExportStatus] = useState('idle');
   const [collectionCount, setCollectionCount] = useState(0);
-  const [activeScreen, setActiveScreen] = useState('home');
+  const [activeScreen, setActiveScreen] = useState(
+    initialSection === 'history' ? 'history' : 'home'
+  );
   const [detailsReturnToHistory, setDetailsReturnToHistory] = useState(false);
   const [form, setForm] = useState({
-    name: '',
-    documentId: '',
     testType: '',
     durationSeconds: '',
     collectionType: 'avaliacao',
   });
+  const [nextOrderNumber, setNextOrderNumber] = useState(1);
+  const [currentReading, setCurrentReading] = useState(null);
   const beepPlayer = useAudioPlayer(null);
   const beepFilesRef = useRef({});
   const readingsRef = useRef([]);
@@ -495,6 +517,27 @@ export default function LegacyAssessmentScreen({ onExit }) {
   const pendingCollectionRef = useRef(null);
   const mountedRef = useRef(true);
   const runTokenRef = useRef(0);
+
+  const returnFromHistory = () => {
+    if (historyOrigin === 'home') {
+      onExit?.();
+      return;
+    }
+    setActiveScreen('home');
+  };
+
+  const exportParticipantCollections = async (format, participantKey) => {
+    const collections = await getCollections();
+    const participantCollections = collections.filter(
+      (collection) =>
+        getParticipantOrderKey(collection.participant) === participantKey
+    );
+    await exportGlobalCollections(
+      format,
+      participantCollections,
+      'participant'
+    );
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -528,11 +571,32 @@ export default function LegacyAssessmentScreen({ onExit }) {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    if (!participant?.name) return undefined;
+    getNextCollectionOrder(participant)
+      .then((orderNumber) => {
+        if (active) setNextOrderNumber(orderNumber);
+      })
+      .catch((error) => {
+        console.error('Falha ao carregar a ordem da coleta:', error);
+        if (active) {
+          Alert.alert(
+            'Falha ao carregar a ordem',
+            error instanceof Error ? error.message : String(error)
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [participant]);
+
+  useEffect(() => {
     const subscription = BackHandler.addEventListener(
       'hardwareBackPress',
       () => {
         if (activeScreen === 'history') {
-          setActiveScreen('home');
+          returnFromHistory();
           return true;
         }
 
@@ -549,7 +613,7 @@ export default function LegacyAssessmentScreen({ onExit }) {
     );
 
     return () => subscription.remove();
-  }, [activeScreen, detailsReturnToHistory]);
+  }, [activeScreen, detailsReturnToHistory, historyOrigin, onExit]);
 
   const playBeep = async (name, audioBase64) => {
     if (!FileSystem.cacheDirectory) {
@@ -583,20 +647,23 @@ export default function LegacyAssessmentScreen({ onExit }) {
   };
 
   const startRecording = () => {
-    Gyroscope.setUpdateInterval(UPDATE_INTERVAL_MS);
-    startedAtRef.current = Date.now();
+    Gyroscope.setUpdateInterval(samplingIntervalMs);
+    startedAtRef.current = monotonicNow();
     readingsRef.current = [];
     setAssessmentResults(null);
+    setCurrentReading(null);
     setExportStatus('idle');
     subscriptionRef.current = Gyroscope.addListener(({ x, y, z }) => {
-      const elapsedMs = Date.now() - startedAtRef.current;
-      readingsRef.current.push({
+      const elapsedMs = monotonicNow() - startedAtRef.current;
+      const reading = {
         elapsedMs,
         x,
         y,
         z,
         phase: elapsedMs < STATIC_PHASE_DURATION_MS ? 'Estatico' : 'Dinamico',
-      });
+      };
+      readingsRef.current.push(reading);
+      setCurrentReading(reading);
     });
     recordingActiveRef.current = true;
     const durationSeconds = pendingCollectionRef.current.durationSeconds;
@@ -613,16 +680,15 @@ export default function LegacyAssessmentScreen({ onExit }) {
   };
 
   const getCollectionFromForm = () => {
-    const name = form.name.trim();
     const testType = form.testType.trim();
     const rawDuration = form.durationSeconds.trim();
     const durationSeconds =
       rawDuration === '' ? null : Number(rawDuration.replace(',', '.'));
 
-    if (!name || !testType) {
+    if (!participant?.name?.trim() || !testType) {
       Alert.alert(
         'Campos obrigatórios',
-        'Informe o nome do indivíduo e o tipo de teste.'
+        'Volte à tela inicial e selecione o indivíduo; depois informe o tipo de teste.'
       );
       return null;
     }
@@ -641,14 +707,17 @@ export default function LegacyAssessmentScreen({ onExit }) {
     const timestamp = new Date().toISOString();
     return {
       id: `${timestamp}-${Math.random().toString(36).slice(2, 9)}`,
+      protocol: 'cervical',
       timestamp,
       participant: {
-        name,
-        documentId: form.documentId.trim(),
+        id: participant.id,
+        name: participant.name.trim(),
+        documentId: participant.documentId.trim(),
       },
       testType,
       durationSeconds,
       collectionType: form.collectionType,
+      orderNumber: nextOrderNumber,
     };
   };
 
@@ -659,6 +728,14 @@ export default function LegacyAssessmentScreen({ onExit }) {
     setCountdown(null);
 
     try {
+      const orderNumber = await getNextCollectionOrder(participant);
+      if (!mountedRef.current || runToken !== runTokenRef.current) return;
+      pendingCollectionRef.current = {
+        ...pendingCollectionRef.current,
+        orderNumber,
+      };
+      setNextOrderNumber(orderNumber);
+
       if (!(await Gyroscope.isAvailableAsync())) {
         throw new Error(
           'O giroscópio não está disponível. Teste em um celular real com esse sensor.'
@@ -708,7 +785,7 @@ export default function LegacyAssessmentScreen({ onExit }) {
         }
         if (!mountedRef.current || runToken !== runTokenRef.current) return;
 
-        const elapsedMs = Date.now() - startedAtRef.current;
+        const elapsedMs = monotonicNow() - startedAtRef.current;
         const nextTickAtMs =
           (STATIC_PHASE_DURATION_MS / 1000 - seconds + 1) * 1000;
         await wait(Math.max(0, nextTickAtMs - elapsedMs));
@@ -759,6 +836,7 @@ export default function LegacyAssessmentScreen({ onExit }) {
     'Giroscópio Y (rad/s)',
     'Giroscópio Z (rad/s)',
     'Fase',
+    'ID da Coleta / Ordem',
   ];
   const summaryHeaders = [
     'Duração total (s)',
@@ -791,6 +869,7 @@ export default function LegacyAssessmentScreen({ onExit }) {
       y,
       z,
       phase === 'Estatico' ? 'Estático' : 'Dinâmico',
+      `${collection.id ?? ''}${Number.isInteger(collection.orderNumber) ? ` / ${collection.orderNumber}` : ''}`,
     ]);
 
   const exportReadings = async (readings, metrics, collection) => {
@@ -946,8 +1025,20 @@ export default function LegacyAssessmentScreen({ onExit }) {
 
     try {
       const savedCollections = await saveCollection(collection);
+      const savedCollection = savedCollections.find(
+        (savedItem) => savedItem.id === collection.id
+      );
       if (mountedRef.current) {
         setCollectionCount(savedCollections.length);
+        onCollectionsChanged?.(savedCollections.length, savedCollections);
+        if (savedCollection) {
+          setNextOrderNumber(savedCollection.orderNumber + 1);
+          setAssessmentResults((currentResults) =>
+            currentResults
+              ? { ...currentResults, collection: savedCollection }
+              : currentResults
+          );
+        }
       }
     } catch (error) {
       console.error('Falha ao salvar coleta no dispositivo:', error);
@@ -1063,9 +1154,16 @@ export default function LegacyAssessmentScreen({ onExit }) {
     return (
       <AssessmentsHistoryScreen
         exportStatus={exportStatus}
-        onBack={() => setActiveScreen('home')}
-        onCollectionsChanged={setCollectionCount}
+        onBack={returnFromHistory}
+        onCollectionsChanged={(count, collections) => {
+          setCollectionCount(count);
+          onCollectionsChanged?.(count, collections);
+        }}
         onExport={exportSavedAssessment}
+        onExportParticipant={exportParticipantCollections}
+        onParticipantUpdated={onParticipantUpdated}
+        onDeleteParticipant={deleteParticipantCollections}
+        onViewPosturalDetails={onViewPosturalDetails}
         onViewDetails={showSavedAssessment}
       />
     );
@@ -1104,6 +1202,12 @@ export default function LegacyAssessmentScreen({ onExit }) {
               {collection.collectionType === 'padrao' ? 'Padrão' : 'Avaliação'}
               {' · '}
               {new Date(collection.timestamp).toLocaleString()}
+            </Text>
+            <Text style={styles.resultParticipantDetail}>
+              Coleta nº {collection.orderNumber ?? '—'}
+            </Text>
+            <Text style={styles.resultCollectionId} selectable>
+              ID da coleta: {collection.id}
             </Text>
           </View>
 
@@ -1258,16 +1362,31 @@ export default function LegacyAssessmentScreen({ onExit }) {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <Text style={styles.title}>Avaliação de equilíbrio</Text>
-        <Text style={styles.subtitle}>Monitoramento postural</Text>
+        <Text style={styles.title}>Execução dos testes</Text>
+        <Text style={styles.subtitle}>Indivíduo: {participant?.name ?? 'Não selecionado'}</Text>
+        {participant?.documentId ? (
+        <Text style={styles.subtitle}>CPF/RG: {participant.documentId}</Text>
+        ) : null}
+        <Text style={styles.orderHint}>
+          ID/ordem automática da próxima coleta: #{nextOrderNumber}
+        </Text>
+        <Text style={styles.samplingHint}>
+          Giroscópio: {samplingIntervalMs} ms (
+          {(1000 / samplingIntervalMs).toFixed(1)} Hz solicitados)
+        </Text>
 
         {onExit && (
           <TouchableOpacity
-            style={styles.protocolButton}
+            style={[
+              styles.protocolButton,
+              status !== 'idle' && styles.disabledButton,
+            ]}
             onPress={onExit}
+            disabled={status !== 'idle'}
             accessibilityRole="button"
+            accessibilityState={{ disabled: status !== 'idle' }}
           >
-            <Text style={styles.protocolButtonText}>Trocar protocolo</Text>
+            <Text style={styles.protocolButtonText}>Voltar ao cadastro</Text>
           </TouchableOpacity>
         )}
 
@@ -1304,40 +1423,28 @@ export default function LegacyAssessmentScreen({ onExit }) {
           </View>
         </TouchableOpacity>
 
+        {onOpenPostural && status === 'idle' ? (
+          <TouchableOpacity
+            style={styles.advancedProtocolButton}
+            onPress={onOpenPostural}
+            accessibilityRole="button"
+          >
+            <Text style={styles.advancedProtocolButtonText}>
+              Abrir protocolo postural avançado
+            </Text>
+          </TouchableOpacity>
+        ) : null}
+
         {status === 'idle' && (
           <View style={styles.formCard}>
-            <Text style={styles.formTitle}>Identificação da coleta</Text>
-
-            <Text style={styles.fieldLabel}>Nome do indivíduo *</Text>
-            <TextInput
-              style={styles.input}
-              value={form.name}
-              onChangeText={(value) => updateForm('name', value)}
-              placeholder="Nome completo"
-              placeholderTextColor="#718078"
-              autoCapitalize="words"
-              returnKeyType="next"
-              accessibilityLabel="Nome do indivíduo, obrigatório"
-            />
-
-            <Text style={styles.fieldLabel}>CPF/RG (opcional)</Text>
-            <TextInput
-              style={styles.input}
-              value={form.documentId}
-              onChangeText={(value) => updateForm('documentId', value)}
-              placeholder="CPF ou RG"
-              placeholderTextColor="#718078"
-              autoCapitalize="none"
-              returnKeyType="next"
-              accessibilityLabel="CPF ou RG, opcional"
-            />
+            <Text style={styles.formTitle}>Configuração do teste</Text>
 
             <Text style={styles.fieldLabel}>Tipo de teste *</Text>
             <TextInput
               style={styles.input}
               value={form.testType}
               onChangeText={(value) => updateForm('testType', value)}
-              placeholder="Ex.: Agachamento unipodal"
+              placeholder="Ex.: Olhos Abertos, Olhos Fechados, Apoio Unipodal"
               placeholderTextColor="#718078"
               autoCapitalize="sentences"
               returnKeyType="next"
@@ -1411,6 +1518,19 @@ export default function LegacyAssessmentScreen({ onExit }) {
               {countdown}
             </Text>
           )}
+          {(status === 'static' || status === 'dynamic') && currentReading ? (
+            <View style={styles.liveReadout}>
+              <Text style={styles.liveReadoutTitle}>
+                Tempo: {currentReading.elapsedMs.toFixed(1)} ms
+              </Text>
+              <Text style={styles.liveReadoutText}>
+                X {currentReading.x.toFixed(4)} · Y {currentReading.y.toFixed(4)} · Z {currentReading.z.toFixed(4)} rad/s
+              </Text>
+              <Text style={styles.liveReadoutText}>
+                Fase: {currentReading.phase === 'Estatico' ? 'Estática' : 'Dinâmica'}
+              </Text>
+            </View>
+          ) : null}
           <Text style={styles.instruction}>{instruction}</Text>
 
           <TouchableOpacity
@@ -1443,9 +1563,6 @@ export default function LegacyAssessmentScreen({ onExit }) {
           </TouchableOpacity>
         </View>
 
-        <Text style={styles.footer}>
-          
-        </Text>
       </ScrollView>
     </SafeAreaView>
   );
@@ -1520,6 +1637,50 @@ const styles = StyleSheet.create({
     color: '#075E3B',
     fontSize: 15,
     fontWeight: '700',
+  },
+  orderHint: {
+    color: '#075E3B',
+    fontSize: 15,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  samplingHint: {
+    color: '#52645C',
+    fontSize: 13,
+    textAlign: 'center',
+  },
+  advancedProtocolButton: {
+    minHeight: 44,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#075E3B',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+  },
+  advancedProtocolButtonText: {
+    color: '#075E3B',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  liveReadout: {
+    width: '100%',
+    backgroundColor: '#E4EFE9',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 16,
+    gap: 5,
+  },
+  liveReadoutTitle: {
+    color: '#142D25',
+    fontSize: 18,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  liveReadoutText: {
+    color: '#263D34',
+    fontSize: 14,
+    textAlign: 'center',
   },
   historyButtonIcon: {
     color: '#FFFFFF',
@@ -1604,6 +1765,11 @@ const styles = StyleSheet.create({
   resultParticipantDetail: {
     color: '#40564D',
     fontSize: 14,
+  },
+  resultCollectionId: {
+    color: '#40564D',
+    fontSize: 12,
+    lineHeight: 18,
   },
   center: {
     flexGrow: 1,
@@ -1760,12 +1926,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 34,
     fontWeight: '800',
-    textAlign: 'center',
-  },
-  footer: {
-    color: '#52645C',
-    fontSize: 15,
-    lineHeight: 21,
     textAlign: 'center',
   },
 });

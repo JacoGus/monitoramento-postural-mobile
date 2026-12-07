@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Accelerometer } from 'expo-sensors';
 import {
-  Accelerometer,
-} from 'expo-sensors';
-import {
+  ActivityIndicator,
   Alert,
+  BackHandler,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -46,10 +46,9 @@ const DEVICE_POSITIONS = [
   { value: 'pelvis', label: 'Pélvica' },
 ];
 const AXIS_OPTIONS = ['x', '-x', 'y', '-y', 'z', '-z'];
-const TARGET_RATES = [50, 100, 200];
 const ARTIFACT_LINEAR_ACCELERATION_M_S2 = 3;
 const ARTIFACT_GYROSCOPE_RAD_S = 4;
-const SAMPLE_INTERVALS = { 50: 20, 100: 10, 200: 5 };
+const DEFAULT_SENSOR_INTERVAL_MS = 10;
 const CONDITION_INSTRUCTIONS = {
   'eyes-open': 'Fixe o olhar em um ponto e permaneça parado.',
   'eyes-open-dual-task':
@@ -207,14 +206,24 @@ function MetricAxisCard({ label, metrics }) {
   );
 }
 
-export default function PosturalAssessmentScreen({ onExit }) {
-  const [view, setView] = useState('setup');
+export default function PosturalAssessmentScreen({
+  onExit,
+  onCollectionsChanged,
+  initialCollectionId,
+  participant,
+  samplingIntervalMs = DEFAULT_SENSOR_INTERVAL_MS,
+}) {
+  const [view, setView] = useState(
+    initialCollectionId ? 'loading-saved' : 'setup'
+  );
   const [condition, setCondition] = useState('eyes-open');
   const [customCondition, setCustomCondition] = useState('');
   const [devicePosition, setDevicePosition] = useState('sternum');
-  const [targetRate, setTargetRate] = useState(100);
+  const targetRate = 1000 / samplingIntervalMs;
   const [durationSeconds, setDurationSeconds] = useState('30');
-  const [participantId, setParticipantId] = useState('');
+  const [participantId, setParticipantId] = useState(
+    participant?.posturalId ?? ''
+  );
   const [age, setAge] = useState('');
   const [gender, setGender] = useState('');
   const [fallsHistory, setFallsHistory] = useState('');
@@ -262,6 +271,8 @@ export default function PosturalAssessmentScreen({ onExit }) {
   const finishRef = useRef(null);
   const finishingRef = useRef(false);
   const isMountedRef = useRef(true);
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
 
   useEffect(
     () => () => {
@@ -272,6 +283,54 @@ export default function PosturalAssessmentScreen({ onExit }) {
     },
     []
   );
+
+  useEffect(() => {
+    if (!initialCollectionId) return undefined;
+    let active = true;
+
+    getCollection(initialCollectionId)
+      .then((savedCollection) => {
+        if (
+          savedCollection.protocol !== 'postural' ||
+          !Array.isArray(savedCollection.readings) ||
+          !savedCollection.metrics
+        ) {
+          throw new Error(
+            'A coleta selecionada não contém dados posturais completos.'
+          );
+        }
+        if (active) {
+          setCollection(savedCollection);
+          setView('results');
+        }
+      })
+      .catch((error) => {
+        console.error('Falha ao carregar detalhes da coleta postural:', error);
+        if (active) {
+          Alert.alert(
+            'Não foi possível abrir os detalhes',
+            error instanceof Error ? error.message : String(error),
+            [{ text: 'Voltar', onPress: () => onExitRef.current?.() }]
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [initialCollectionId]);
+
+  useEffect(() => {
+    if (!initialCollectionId) return undefined;
+    const subscription = BackHandler.addEventListener(
+      'hardwareBackPress',
+      () => {
+        onExitRef.current?.();
+        return true;
+      }
+    );
+    return () => subscription.remove();
+  }, [initialCollectionId]);
 
   const loadSavedCollections = async () => {
     try {
@@ -471,7 +530,7 @@ export default function PosturalAssessmentScreen({ onExit }) {
       setCountdown(null);
       if (!isMountedRef.current) return;
       recordingStartTimestampRef.current = new Date().toISOString();
-      const rateInterval = SAMPLE_INTERVALS[targetRate];
+      const rateInterval = samplingIntervalMs;
       sensorSessionRef.current = createPosturalSensorSession({
         intervalMs: rateInterval,
         axisMapping,
@@ -564,8 +623,8 @@ export default function PosturalAssessmentScreen({ onExit }) {
         timestamp: recordingStartTimestampRef.current,
         participant: {
           id: participantId.trim(),
-          name: participantId.trim(),
-          documentId: '',
+          name: participant?.name ?? participantId.trim(),
+          documentId: participant?.documentId ?? '',
           age: parsedAge,
           gender: gender.trim(),
           fallsHistory: fallsHistory.trim(),
@@ -612,7 +671,8 @@ export default function PosturalAssessmentScreen({ onExit }) {
     }
 
     try {
-      await saveCollection(collectionToSave);
+      const savedCollections = await saveCollection(collectionToSave);
+      onCollectionsChanged?.(savedCollections.length, savedCollections);
     } catch (error) {
       console.error('Falha ao salvar coleta postural no dispositivo:', error);
       if (isMountedRef.current) {
@@ -732,6 +792,20 @@ export default function PosturalAssessmentScreen({ onExit }) {
       <Text style={styles.backButtonText}>‹ {backLabel}</Text>
     </TouchableOpacity>
   );
+
+  if (view === 'loading-saved') {
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <StatusBar barStyle="dark-content" backgroundColor="#F4F7F5" />
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color="#075E3B" />
+          <Text style={styles.statusText}>
+            Carregando gráficos e detalhes da avaliação...
+          </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   if (view === 'execution') {
     const effectiveRate = getRate(samplingRates);
@@ -854,8 +928,14 @@ export default function PosturalAssessmentScreen({ onExit }) {
         <StatusBar barStyle="dark-content" backgroundColor="#F4F7F5" />
         <ScrollView contentContainerStyle={styles.container}>
           {header(
-            () => setView(collection.protocol === 'postural' ? 'history' : 'setup'),
-            collection.protocol === 'postural' ? 'Histórico' : 'Configuração'
+            () => {
+              if (initialCollectionId) {
+                onExitRef.current?.();
+              } else {
+                setView('history');
+              }
+            },
+            initialCollectionId ? 'Avaliações Salvas' : 'Histórico'
           )}
           <Text style={styles.title}>Resumo do teste</Text>
           <Text style={styles.conditionBanner}>
@@ -868,6 +948,11 @@ export default function PosturalAssessmentScreen({ onExit }) {
             {metrics.fullSampleCount} amostras sincronizadas ·{' '}
             {collection.sensorReadings?.length ?? 0} amostras nativas
           </Text>
+          <Text style={styles.subtitle}>
+            Coleta nº {collection.orderNumber ?? '—'} ·{' '}
+            {new Date(collection.timestamp).toLocaleString()}
+          </Text>
+          <Text style={styles.subtitle}>ID da coleta: {collection.id}</Text>
           <Text style={styles.subtitle}>
             Frequência efetiva: {metrics.effectiveSamplingHz?.toFixed(1) ?? '—'} Hz
           </Text>
@@ -919,9 +1004,22 @@ export default function PosturalAssessmentScreen({ onExit }) {
           >
             <Text style={styles.secondaryButtonText}>Exportar CSV</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.discardButton} onPress={restart}>
-            <Text style={styles.discardButtonText}>Nova tentativa / avaliação</Text>
-          </TouchableOpacity>
+          {initialCollectionId ? (
+            <TouchableOpacity
+              style={styles.primaryButton}
+              onPress={() => onExitRef.current?.()}
+            >
+              <Text style={styles.primaryButtonText}>
+                Voltar às Avaliações Salvas
+              </Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity style={styles.discardButton} onPress={restart}>
+              <Text style={styles.discardButtonText}>
+                Nova tentativa / avaliação
+              </Text>
+            </TouchableOpacity>
+          )}
         </ScrollView>
       </SafeAreaView>
     );
@@ -1086,14 +1184,10 @@ export default function PosturalAssessmentScreen({ onExit }) {
           />
           <Text style={styles.fieldLabel}>Frequência alvo</Text>
           <View style={styles.choiceRow}>
-            {TARGET_RATES.map((rate) => (
-              <ChoiceRow
-                key={rate}
-                label={`${rate} Hz${rate === 100 ? ' (recom.)' : rate === 200 ? ' (máx. alvo)' : ''}`}
-                selected={targetRate === rate}
-                onPress={() => setTargetRate(rate)}
-              />
-            ))}
+            <Text style={styles.statusText}>
+              Configurada na tela inicial: {samplingIntervalMs} ms (
+              {targetRate.toFixed(1)} Hz)
+            </Text>
           </View>
           <Text style={styles.smallNote}>
             A frequência é solicitada ao sistema. A taxa efetiva depende do aparelho e será medida e exportada.
@@ -1189,11 +1283,6 @@ export default function PosturalAssessmentScreen({ onExit }) {
           </TouchableOpacity>
         </View>
 
-        <View style={styles.privacyNote}>
-          <Text style={styles.smallNote}>
-            Evite nome, CPF e outros identificadores diretos. O histórico é local e não criptografado. Obtenha consentimento e siga o protocolo e as aprovações éticas aplicáveis.
-          </Text>
-        </View>
         <TouchableOpacity
           style={styles.primaryButton}
           onPress={() => {
@@ -1214,6 +1303,13 @@ export default function PosturalAssessmentScreen({ onExit }) {
 
 const styles = StyleSheet.create({
   safeArea: { flex: 1, backgroundColor: '#F4F7F5' },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 12,
+    padding: 24,
+  },
   container: {
     flexGrow: 1,
     paddingHorizontal: 20,
